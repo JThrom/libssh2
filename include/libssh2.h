@@ -927,6 +927,13 @@ LIBSSH2_API int libssh2_channel_process_startup(LIBSSH2_CHANNEL *channel,
                                                 unsigned int request_len,
                                                 const char *message,
                                                 unsigned int message_len);
+
+LIBSSH2_API int libssh2_channel_process_startup_no_reply(
+    LIBSSH2_CHANNEL *channel,
+    const char *request,
+    unsigned int request_len,
+    const char *message,
+    unsigned int message_len);
 #define libssh2_channel_shell(channel) \
     libssh2_channel_process_startup((channel), "shell", sizeof("shell") - 1, \
                                     NULL, 0)

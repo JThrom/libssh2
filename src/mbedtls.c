@@ -59,6 +59,12 @@
 static mbedtls_entropy_context  _libssh2_mbedtls_entropy;
 static mbedtls_ctr_drbg_context _libssh2_mbedtls_ctr_drbg;
 
+int
+libssh2_ref10_ed25519_verify(const uint8_t *signature,
+                             const uint8_t *message,
+                             size_t message_len,
+                             const uint8_t *public_key);
+
 /*******************************************************************/
 /*
  * mbedTLS backend: Generic functions
@@ -68,9 +74,13 @@ void
 _libssh2_mbedtls_init(void)
 {
     int ret;
+    psa_status_t psa_ret;
 
     mbedtls_entropy_init(&_libssh2_mbedtls_entropy);
     mbedtls_ctr_drbg_init(&_libssh2_mbedtls_ctr_drbg);
+
+    psa_ret = psa_crypto_init();
+    (void)psa_ret;
 
     ret = mbedtls_ctr_drbg_seed(&_libssh2_mbedtls_ctr_drbg,
                                 mbedtls_entropy_func,
@@ -1508,6 +1518,263 @@ _libssh2_mbedtls_ecdsa_free(libssh2_ecdsa_ctx *ctx)
     mbedtls_free(ctx);
 }
 #endif /* LIBSSH2_ECDSA */
+
+#if LIBSSH2_ED25519
+
+int
+_libssh2_curve25519_new(LIBSSH2_SESSION *session,
+                        unsigned char **out_public_key,
+                        unsigned char **out_private_key)
+{
+    psa_key_attributes_t attrs = PSA_KEY_ATTRIBUTES_INIT;
+    mbedtls_svc_key_id_t key_id = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_status_t st;
+    uint8_t *pub = NULL;
+    uint8_t *priv = NULL;
+    size_t pub_len = 0;
+    size_t priv_len = 0;
+
+    if(!session)
+        return -1;
+
+    if(out_public_key) {
+        *out_public_key = NULL;
+    }
+    if(out_private_key) {
+        *out_private_key = NULL;
+    }
+
+    psa_set_key_usage_flags(&attrs, PSA_KEY_USAGE_DERIVE | PSA_KEY_USAGE_EXPORT);
+    psa_set_key_algorithm(&attrs, PSA_ALG_ECDH);
+    psa_set_key_type(&attrs, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_MONTGOMERY));
+    psa_set_key_bits(&attrs, 255);
+
+    st = psa_generate_key(&attrs, &key_id);
+    if(st != PSA_SUCCESS) {
+        return _libssh2_error(session, LIBSSH2_ERROR_KEX_FAILURE,
+                              "Unable to generate curve25519 keypair");
+    }
+
+    if(out_private_key) {
+        priv = LIBSSH2_ALLOC(session, LIBSSH2_ED25519_KEY_LEN);
+        if(!priv) {
+            psa_destroy_key(key_id);
+            return _libssh2_error(session, LIBSSH2_ERROR_ALLOC,
+                                  "Unable to allocate memory for curve25519 private key");
+        }
+
+        st = psa_export_key(key_id, priv, LIBSSH2_ED25519_KEY_LEN, &priv_len);
+        if(st != PSA_SUCCESS || priv_len != LIBSSH2_ED25519_KEY_LEN) {
+            _libssh2_mbedtls_safe_free(priv, LIBSSH2_ED25519_KEY_LEN);
+            psa_destroy_key(key_id);
+            return _libssh2_error(session, LIBSSH2_ERROR_KEX_FAILURE,
+                                  "Unable to export curve25519 private key");
+        }
+    }
+
+    if(out_public_key) {
+        pub = LIBSSH2_ALLOC(session, LIBSSH2_ED25519_KEY_LEN);
+        if(!pub) {
+            if(priv) _libssh2_mbedtls_safe_free(priv, LIBSSH2_ED25519_KEY_LEN);
+            psa_destroy_key(key_id);
+            return _libssh2_error(session, LIBSSH2_ERROR_ALLOC,
+                                  "Unable to allocate memory for curve25519 public key");
+        }
+
+        st = psa_export_public_key(key_id, pub, LIBSSH2_ED25519_KEY_LEN, &pub_len);
+        if(st != PSA_SUCCESS || pub_len != LIBSSH2_ED25519_KEY_LEN) {
+            _libssh2_mbedtls_safe_free(pub, LIBSSH2_ED25519_KEY_LEN);
+            if(priv) _libssh2_mbedtls_safe_free(priv, LIBSSH2_ED25519_KEY_LEN);
+            psa_destroy_key(key_id);
+            return _libssh2_error(session, LIBSSH2_ERROR_KEX_FAILURE,
+                                  "Unable to export curve25519 public key");
+        }
+    }
+
+    psa_destroy_key(key_id);
+
+    if(out_public_key)
+        *out_public_key = pub;
+    if(out_private_key)
+        *out_private_key = priv;
+
+    return 0;
+}
+
+int
+_libssh2_curve25519_gen_k(_libssh2_bn **k,
+                          uint8_t private_key[LIBSSH2_ED25519_KEY_LEN],
+                          uint8_t server_public_key[LIBSSH2_ED25519_KEY_LEN])
+{
+    psa_key_attributes_t attrs = PSA_KEY_ATTRIBUTES_INIT;
+    mbedtls_svc_key_id_t key_id = MBEDTLS_SVC_KEY_ID_INIT;
+    psa_status_t st;
+    uint8_t shared[LIBSSH2_ED25519_KEY_LEN];
+    size_t shared_len = 0;
+    int rc = -1;
+
+    if(!k || !*k || !private_key || !server_public_key)
+        return -1;
+
+    memset(shared, 0, sizeof(shared));
+
+    psa_set_key_usage_flags(&attrs, PSA_KEY_USAGE_DERIVE);
+    psa_set_key_algorithm(&attrs, PSA_ALG_ECDH);
+    psa_set_key_type(&attrs, PSA_KEY_TYPE_ECC_KEY_PAIR(PSA_ECC_FAMILY_MONTGOMERY));
+    psa_set_key_bits(&attrs, 255);
+
+    st = psa_import_key(&attrs,
+                        private_key,
+                        LIBSSH2_ED25519_KEY_LEN,
+                        &key_id);
+    if(st != PSA_SUCCESS) {
+        return -1;
+    }
+
+    st = psa_raw_key_agreement(PSA_ALG_ECDH,
+                               key_id,
+                               server_public_key,
+                               LIBSSH2_ED25519_KEY_LEN,
+                               shared,
+                               sizeof(shared),
+                               &shared_len);
+    if(st == PSA_SUCCESS && shared_len == LIBSSH2_ED25519_KEY_LEN) {
+        rc = _libssh2_bn_from_bin(*k, shared_len, shared);
+    }
+
+    psa_destroy_key(key_id);
+    _libssh2_explicit_zero(shared, sizeof(shared));
+    return rc;
+}
+
+int
+_libssh2_ed25519_new_public(libssh2_ed25519_ctx **ed_ctx,
+                            LIBSSH2_SESSION *session,
+                            const unsigned char *raw_pub_key,
+                            const size_t key_len)
+{
+    libssh2_ed25519_ctx *ctx;
+
+    if(!ed_ctx || !session || !raw_pub_key || key_len != LIBSSH2_ED25519_KEY_LEN)
+        return -1;
+
+    ctx = mbedtls_calloc(1, sizeof(*ctx));
+    if(!ctx) {
+        return _libssh2_error(session, LIBSSH2_ERROR_ALLOC,
+                              "Unable to allocate ED25519 public key context");
+    }
+
+    ctx->session = session;
+    memcpy(ctx->pubkey, raw_pub_key, LIBSSH2_ED25519_KEY_LEN);
+    *ed_ctx = ctx;
+    return 0;
+}
+
+int
+_libssh2_ed25519_verify(libssh2_ed25519_ctx *ctx, const uint8_t *s,
+                        size_t s_len, const uint8_t *m, size_t m_len)
+{
+    if(!ctx || !s || !m || s_len != LIBSSH2_ED25519_SIG_LEN)
+        return -1;
+
+    if(libssh2_ref10_ed25519_verify(s, m, m_len, ctx->pubkey) != 0) {
+        if(ctx->session) {
+            _libssh2_error(ctx->session, LIBSSH2_ERROR_HOSTKEY_SIGN,
+                           "ED25519 verify failed");
+        }
+        return -1;
+    }
+
+    return 0;
+}
+
+int
+_libssh2_ed25519_sign(libssh2_ed25519_ctx *ctx, LIBSSH2_SESSION *session,
+                      uint8_t **out_sig, size_t *out_sig_len,
+                      const uint8_t *message, size_t message_len)
+{
+    (void)ctx;
+    (void)out_sig;
+    (void)out_sig_len;
+    (void)message;
+    (void)message_len;
+    return _libssh2_error(session, LIBSSH2_ERROR_METHOD_NOT_SUPPORTED,
+                          "ED25519 signing is not implemented in mbedTLS backend");
+}
+
+int
+_libssh2_ed25519_new_private(libssh2_ed25519_ctx **ed_ctx,
+                             LIBSSH2_SESSION *session,
+                             const char *filename,
+                             const uint8_t *passphrase)
+{
+    (void)ed_ctx;
+    (void)filename;
+    (void)passphrase;
+    return _libssh2_error(session, LIBSSH2_ERROR_METHOD_NOT_SUPPORTED,
+                          "ED25519 private key loading is not implemented in mbedTLS backend");
+}
+
+int
+_libssh2_ed25519_new_private_sk(libssh2_ed25519_ctx **ed_ctx,
+                                unsigned char *flags,
+                                const char **application,
+                                const unsigned char **key_handle,
+                                size_t *handle_len,
+                                LIBSSH2_SESSION *session,
+                                const char *filename,
+                                const uint8_t *passphrase)
+{
+    (void)ed_ctx;
+    (void)flags;
+    (void)application;
+    (void)key_handle;
+    (void)handle_len;
+    (void)filename;
+    (void)passphrase;
+    return _libssh2_error(session, LIBSSH2_ERROR_METHOD_NOT_SUPPORTED,
+                          "ED25519 security-key private loading is not implemented in mbedTLS backend");
+}
+
+int
+_libssh2_ed25519_new_private_frommemory(libssh2_ed25519_ctx **ed_ctx,
+                                        LIBSSH2_SESSION *session,
+                                        const char *filedata,
+                                        size_t filedata_len,
+                                        const unsigned char *passphrase)
+{
+    (void)ed_ctx;
+    (void)filedata;
+    (void)filedata_len;
+    (void)passphrase;
+    return _libssh2_error(session, LIBSSH2_ERROR_METHOD_NOT_SUPPORTED,
+                          "ED25519 private key loading from memory is not implemented in mbedTLS backend");
+}
+
+int
+_libssh2_ed25519_new_private_frommemory_sk(libssh2_ed25519_ctx **ed_ctx,
+                                           unsigned char *flags,
+                                           const char **application,
+                                           const unsigned char **key_handle,
+                                           size_t *handle_len,
+                                           LIBSSH2_SESSION *session,
+                                           const char *filedata,
+                                           size_t filedata_len,
+                                           const unsigned char *passphrase)
+{
+    (void)ed_ctx;
+    (void)flags;
+    (void)application;
+    (void)key_handle;
+    (void)handle_len;
+    (void)filedata;
+    (void)filedata_len;
+    (void)passphrase;
+    return _libssh2_error(session, LIBSSH2_ERROR_METHOD_NOT_SUPPORTED,
+                          "ED25519 security-key private loading from memory is not implemented in mbedTLS backend");
+}
+
+#endif /* LIBSSH2_ED25519 */
 
 
 /* _libssh2_supported_key_sign_algorithms

@@ -758,9 +758,15 @@ static int diffie_hellman_sha_algo(LIBSSH2_SESSION *session,
             _libssh2_debug((session, LIBSSH2_TRACE_KEX,
                            "Failed hostkey sig_verify(): %s: %d",
                            session->hostkey->name, err));
-            ret = _libssh2_error(session, LIBSSH2_ERROR_HOSTKEY_SIGN,
-                                 "Unable to verify hostkey signature "
-                                 "DH-SHA");
+            if(session->err_code == LIBSSH2_ERROR_HOSTKEY_SIGN &&
+               session->err_msg && session->err_msg[0]) {
+                ret = LIBSSH2_ERROR_HOSTKEY_SIGN;
+            }
+            else {
+                ret = _libssh2_error(session, LIBSSH2_ERROR_HOSTKEY_SIGN,
+                                     "Unable to verify hostkey signature "
+                                     "DH-SHA");
+            }
             goto clean_exit;
         }
 
@@ -2102,9 +2108,15 @@ static int ecdh_sha2_nistp(LIBSSH2_SESSION *session, libssh2_curve_type type,
         }
 
         if(rc) {
-            ret = _libssh2_error(session, LIBSSH2_ERROR_HOSTKEY_SIGN,
-                                 "Unable to verify hostkey signature "
-                                 "ECDH");
+            if(session->err_code == LIBSSH2_ERROR_HOSTKEY_SIGN &&
+               session->err_msg && session->err_msg[0]) {
+                ret = LIBSSH2_ERROR_HOSTKEY_SIGN;
+            }
+            else {
+                ret = _libssh2_error(session, LIBSSH2_ERROR_HOSTKEY_SIGN,
+                                     "Unable to verify hostkey signature "
+                                     "ECDH");
+            }
             goto clean_exit;
         }
 
@@ -2764,9 +2776,15 @@ curve25519_sha256(LIBSSH2_SESSION *session, unsigned char *data,
         LIBSSH2_KEX_METHOD_EC_SHA_HASH_CREATE_VERIFY(256);
 
         if(rc) {
-            ret = _libssh2_error(session, LIBSSH2_ERROR_HOSTKEY_SIGN,
-                                 "Unable to verify hostkey signature "
-                                 "curve25519");
+            if(session->err_code == LIBSSH2_ERROR_HOSTKEY_SIGN &&
+               session->err_msg && session->err_msg[0]) {
+                ret = LIBSSH2_ERROR_HOSTKEY_SIGN;
+            }
+            else {
+                ret = _libssh2_error(session, LIBSSH2_ERROR_HOSTKEY_SIGN,
+                                     "Unable to verify hostkey signature "
+                                     "curve25519");
+            }
             goto clean_exit;
         }
 
@@ -3593,6 +3611,94 @@ kex_get_method_by_name(const char *name, size_t name_len,
     return NULL;
 }
 
+#define LIBSSH2_KEX_LIST_SCRATCH 160
+
+static void
+kex_list_snippet(const unsigned char *list, size_t list_len,
+                 char *out, size_t out_len)
+{
+    size_t i;
+    size_t max_copy;
+
+    if(!out || out_len == 0) {
+        return;
+    }
+
+    if(!list || list_len == 0) {
+        out[0] = '\0';
+        return;
+    }
+
+    max_copy = out_len - 1;
+    if(list_len < max_copy) {
+        max_copy = list_len;
+    }
+
+    for(i = 0; i < max_copy; i++) {
+        unsigned char c = list[i];
+        out[i] = (c >= 32 && c <= 126) ? (char)c : '?';
+    }
+    out[max_copy] = '\0';
+
+    if(list_len > max_copy && out_len > 4) {
+        out[out_len - 4] = '.';
+        out[out_len - 3] = '.';
+        out[out_len - 2] = '.';
+        out[out_len - 1] = '\0';
+    }
+}
+
+static int
+kex_set_negotiation_failure(LIBSSH2_SESSION *session,
+                            const char *stage,
+                            const char *client_prefs,
+                            const unsigned char *server_list,
+                            size_t server_list_len)
+{
+    char server_buf[LIBSSH2_KEX_LIST_SCRATCH];
+    char msg[360];
+    const char *client =
+        (client_prefs && client_prefs[0]) ? client_prefs : "<libssh2-default-order>";
+
+    kex_list_snippet(server_list, server_list_len, server_buf,
+                     sizeof(server_buf));
+
+    snprintf(msg, sizeof(msg),
+             "KEX negotiation failed at %s (client='%s' server='%s')",
+             stage,
+             client,
+             server_buf[0] ? server_buf : "<empty>");
+
+    return _libssh2_error_flags(session, LIBSSH2_ERROR_KEX_FAILURE, msg,
+                                LIBSSH2_ERR_FLAG_DUP);
+}
+
+static int
+kex_set_hostkey_compat_failure(LIBSSH2_SESSION *session,
+                               const char *kex_name,
+                               const char *client_hostkey_prefs,
+                               const unsigned char *server_hostkey_list,
+                               size_t server_hostkey_list_len)
+{
+    char server_buf[LIBSSH2_KEX_LIST_SCRATCH];
+    char msg[420];
+    const char *client =
+        (client_hostkey_prefs && client_hostkey_prefs[0]) ?
+        client_hostkey_prefs : "<libssh2-default-order>";
+
+    kex_list_snippet(server_hostkey_list, server_hostkey_list_len, server_buf,
+                     sizeof(server_buf));
+
+    snprintf(msg, sizeof(msg),
+             "KEX negotiation failed: hostkey mismatch for kex '%s' (client='%s' server='%s')",
+             (kex_name && kex_name[0]) ? kex_name : "<unknown>",
+             client,
+             server_buf[0] ? server_buf : "<empty>");
+
+    return _libssh2_error_flags(session, LIBSSH2_ERROR_KEX_FAILURE, msg,
+                                LIBSSH2_ERR_FLAG_DUP);
+}
+
 
 
 /* kex_agree_hostkey
@@ -3681,8 +3787,13 @@ static int kex_agree_kex_hostkey(LIBSSH2_SESSION * session, unsigned char *kex,
 {
     const LIBSSH2_KEX_METHOD **kexp = libssh2_kex_methods;
     unsigned char *s;
+    int found_kex = 0;
+    int found_kex_but_no_hostkey = 0;
+    char first_kex[80];
     const unsigned char *strict =
         (const unsigned char *)"kex-strict-s-v00@openssh.com";
+
+    first_kex[0] = '\0';
 
     if(_libssh2_kex_agree_instr(kex, kex_len, strict, 28)) {
         session->kex_strict = 1;
@@ -3700,6 +3811,16 @@ static int kex_agree_kex_hostkey(LIBSSH2_SESSION * session, unsigned char *kex,
                     kex_get_method_by_name((char *) s, method_len,
                                            (const LIBSSH2_COMMON_METHOD **)
                                            kexp);
+
+                found_kex = 1;
+                if(!first_kex[0]) {
+                    size_t copy_len = method_len;
+                    if(copy_len >= sizeof(first_kex)) {
+                        copy_len = sizeof(first_kex) - 1;
+                    }
+                    memcpy(first_kex, s, copy_len);
+                    first_kex[copy_len] = '\0';
+                }
 
                 if(!method) {
                     /* Invalid method -- Should never be reached */
@@ -3720,11 +3841,21 @@ static int kex_agree_kex_hostkey(LIBSSH2_SESSION * session, unsigned char *kex,
                     }
                     return 0;
                 }
+
+                found_kex_but_no_hostkey = 1;
             }
 
             s = p ? p + 1 : NULL;
         }
-        return -1;
+        if(found_kex_but_no_hostkey) {
+            return kex_set_hostkey_compat_failure(session, first_kex,
+                                                  session->hostkey_prefs,
+                                                  hostkey, hostkey_len);
+        }
+
+        return kex_set_negotiation_failure(session, "kex",
+                                           session->kex_prefs,
+                                           kex, kex_len);
     }
 
     while(*kexp && (*kexp)->name) {
@@ -3732,6 +3863,11 @@ static int kex_agree_kex_hostkey(LIBSSH2_SESSION * session, unsigned char *kex,
                                      (const unsigned char *) (*kexp)->name,
                                      strlen((*kexp)->name));
         if(s) {
+            found_kex = 1;
+            if(!first_kex[0]) {
+                snprintf(first_kex, sizeof(first_kex), "%s", (*kexp)->name);
+            }
+
             /* We've agreed on a key exchange method,
              * Can we agree on a hostkey that works with this kex?
              */
@@ -3746,10 +3882,23 @@ static int kex_agree_kex_hostkey(LIBSSH2_SESSION * session, unsigned char *kex,
                 }
                 return 0;
             }
+
+            found_kex_but_no_hostkey = 1;
         }
         kexp++;
     }
-    return -1;
+
+    (void)found_kex;
+
+    if(found_kex_but_no_hostkey) {
+        return kex_set_hostkey_compat_failure(session, first_kex,
+                                              session->hostkey_prefs,
+                                              hostkey, hostkey_len);
+    }
+
+    return kex_set_negotiation_failure(session, "kex",
+                                       session->kex_prefs,
+                                       kex, kex_len);
 }
 
 
@@ -3989,21 +4138,44 @@ static int kex_agree_methods(LIBSSH2_SESSION * session, unsigned char *data,
         return -1;
     }
 
-    if(kex_agree_crypt(session, &session->local, crypt_cs, crypt_cs_len)
-       || kex_agree_crypt(session, &session->remote, crypt_sc, crypt_sc_len)) {
-        return -1;
+    if(kex_agree_crypt(session, &session->local, crypt_cs, crypt_cs_len)) {
+        return kex_set_negotiation_failure(session, "cipher(client->server)",
+                                           session->local.crypt_prefs,
+                                           crypt_cs, crypt_cs_len);
+    }
+
+    if(kex_agree_crypt(session, &session->remote, crypt_sc, crypt_sc_len)) {
+        return kex_set_negotiation_failure(session, "cipher(server->client)",
+                                           session->remote.crypt_prefs,
+                                           crypt_sc, crypt_sc_len);
     }
 
     /* This must happen after kex_agree_crypt since some MACs depend on the
        negotiated crypto method */
-    if(kex_agree_mac(session, &session->local, mac_cs, mac_cs_len)
-       || kex_agree_mac(session, &session->remote, mac_sc, mac_sc_len)) {
-        return -1;
+    if(kex_agree_mac(session, &session->local, mac_cs, mac_cs_len)) {
+        return kex_set_negotiation_failure(session, "mac(client->server)",
+                                           session->local.mac_prefs,
+                                           mac_cs, mac_cs_len);
     }
 
-    if(kex_agree_comp(session, &session->local, comp_cs, comp_cs_len)
-       || kex_agree_comp(session, &session->remote, comp_sc, comp_sc_len)) {
-        return -1;
+    if(kex_agree_mac(session, &session->remote, mac_sc, mac_sc_len)) {
+        return kex_set_negotiation_failure(session, "mac(server->client)",
+                                           session->remote.mac_prefs,
+                                           mac_sc, mac_sc_len);
+    }
+
+    if(kex_agree_comp(session, &session->local, comp_cs, comp_cs_len)) {
+        return kex_set_negotiation_failure(session,
+                                           "compression(client->server)",
+                                           session->local.comp_prefs,
+                                           comp_cs, comp_cs_len);
+    }
+
+    if(kex_agree_comp(session, &session->remote, comp_sc, comp_sc_len)) {
+        return kex_set_negotiation_failure(session,
+                                           "compression(server->client)",
+                                           session->remote.comp_prefs,
+                                           comp_sc, comp_sc_len);
     }
 
 #if 0
@@ -4160,9 +4332,14 @@ _libssh2_kex_exchange(LIBSSH2_SESSION * session, int reexchange,
                 return retcode;
             }
             else if(retcode) {
-                rc = _libssh2_error(session,
-                                    LIBSSH2_ERROR_KEY_EXCHANGE_FAILURE,
-                                    "Unrecoverable error exchanging keys");
+                if(session->err_code == retcode && session->err_msg &&
+                   session->err_msg[0]) {
+                    rc = retcode;
+                }
+                else {
+                    rc = _libssh2_error(session, retcode,
+                                        "Unrecoverable error exchanging keys");
+                }
             }
         }
     }

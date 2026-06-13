@@ -57,6 +57,7 @@
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/error.h>
+#include <psa/crypto.h>
 
 /* Define which features are supported. */
 #define LIBSSH2_MD5             1
@@ -90,7 +91,20 @@
 #else
 # define LIBSSH2_ECDSA          0
 #endif
-#define LIBSSH2_ED25519         0
+#define LIBSSH2_ED25519         1
+
+typedef struct {
+    LIBSSH2_SESSION *session;
+    uint8_t pubkey[32];
+} libssh2_ed25519_ctx;
+
+#define _libssh2_ed25519_free(ctx)                                       \
+    do {                                                                  \
+        if((ctx)) {                                                       \
+            _libssh2_explicit_zero((ctx), sizeof(*(ctx)));               \
+            mbedtls_free((ctx));                                          \
+        }                                                                 \
+    } while(0)
 
 #include "crypto_config.h"
 

@@ -1522,10 +1522,11 @@ libssh2_channel_x11_req_ex(LIBSSH2_CHANNEL *channel, int single_connection,
  *
  * Primitive for libssh2_channel_(shell|exec|subsystem)
  */
-int
-_libssh2_channel_process_startup(LIBSSH2_CHANNEL *channel,
-                                 const char *request, size_t request_len,
-                                 const char *message, size_t message_len)
+static int
+channel_process_startup(LIBSSH2_CHANNEL *channel,
+                        const char *request, size_t request_len,
+                        const char *message, size_t message_len,
+                        int want_reply)
 {
     LIBSSH2_SESSION *session = channel->session;
     unsigned char *s;
@@ -1563,7 +1564,7 @@ _libssh2_channel_process_startup(LIBSSH2_CHANNEL *channel,
         *(s++) = SSH_MSG_CHANNEL_REQUEST;
         _libssh2_store_u32(&s, channel->remote.id);
         _libssh2_store_str(&s, request, request_len);
-        *(s++) = 0x01;
+        *(s++) = want_reply ? 0x01 : 0x00;
 
         if(message)
             _libssh2_store_u32(&s, (uint32_t)message_len);
@@ -1598,6 +1599,10 @@ _libssh2_channel_process_startup(LIBSSH2_CHANNEL *channel,
     }
 
     if(channel->process_state == libssh2_NB_state_sent) {
+        if(!want_reply) {
+            channel->process_state = libssh2_NB_state_end;
+            return 0;
+        }
         unsigned char *data;
         size_t data_len;
         unsigned char code;
@@ -1626,6 +1631,24 @@ _libssh2_channel_process_startup(LIBSSH2_CHANNEL *channel,
                           "channel-process-startup");
 }
 
+int
+_libssh2_channel_process_startup(LIBSSH2_CHANNEL *channel,
+                                 const char *request, size_t request_len,
+                                 const char *message, size_t message_len)
+{
+    return channel_process_startup(channel, request, request_len,
+                                   message, message_len, 1);
+}
+
+int
+_libssh2_channel_process_startup_no_reply(LIBSSH2_CHANNEL *channel,
+                                          const char *request, size_t request_len,
+                                          const char *message, size_t message_len)
+{
+    return channel_process_startup(channel, request, request_len,
+                                   message, message_len, 0);
+}
+
 /*
  * libssh2_channel_process_startup
  *
@@ -1644,6 +1667,25 @@ libssh2_channel_process_startup(LIBSSH2_CHANNEL *channel,
     BLOCK_ADJUST(rc, channel->session,
                  _libssh2_channel_process_startup(channel, req, req_len,
                                                   msg, msg_len));
+    return rc;
+}
+
+LIBSSH2_API int
+libssh2_channel_process_startup_no_reply(LIBSSH2_CHANNEL *channel,
+                                         const char *req, unsigned int req_len,
+                                         const char *msg, unsigned int msg_len)
+{
+    int rc;
+
+    if(!channel)
+        return LIBSSH2_ERROR_BAD_USE;
+
+    BLOCK_ADJUST(rc, channel->session,
+                 _libssh2_channel_process_startup_no_reply(channel,
+                                                           req,
+                                                           req_len,
+                                                           msg,
+                                                           msg_len));
     return rc;
 }
 

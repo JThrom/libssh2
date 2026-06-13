@@ -801,9 +801,14 @@ session_startup(LIBSSH2_SESSION *session, libssh2_socket_t sock)
         rc = _libssh2_kex_exchange(session, 0, &session->startup_key_state);
         if(rc == LIBSSH2_ERROR_EAGAIN)
             return rc;
-        else if(rc)
+        else if(rc) {
+            if(session->err_code == rc && session->err_msg &&
+               session->err_msg[0]) {
+                return rc;
+            }
             return _libssh2_error(session, rc,
                                   "Unable to exchange encryption keys");
+        }
 
         session->startup_state = libssh2_NB_state_sent2;
     }

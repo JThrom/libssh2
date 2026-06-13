@@ -107,6 +107,11 @@ _libssh2_channel_process_startup(LIBSSH2_CHANNEL *channel,
                                  const char *request, size_t request_len,
                                  const char *message, size_t message_len);
 
+int
+_libssh2_channel_process_startup_no_reply(LIBSSH2_CHANNEL *channel,
+                                          const char *request, size_t request_len,
+                                          const char *message, size_t message_len);
+
 /*
  * _libssh2_channel_read
  *
